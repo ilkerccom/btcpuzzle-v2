@@ -1,0 +1,37 @@
+{
+    // F5 debugging. "cppvsdbg" needs the C/C++ extension (ms-vscode.cpptools) on
+    // Windows; "lldb" needs CodeLLDB (vadimcn.vscode-lldb) on Windows or Linux.
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Debug: puzzle 38 (Windows)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/target/debug/btcpuzzle.exe",
+            "args": ["--puzzle", "38"],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "preLaunchTask": "build: debug"
+        },
+        {
+            "name": "Debug: selftest (Windows)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/target/debug/btcpuzzle.exe",
+            "args": ["selftest", "--bits", "20"],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "preLaunchTask": "build: debug"
+        },
+        {
+            "name": "Debug: puzzle 38 (CodeLLDB)",
+            "type": "lldb",
+            "request": "launch",
+            "program": "${workspaceFolder}/target/debug/btcpuzzle",
+            "windows": { "program": "${workspaceFolder}/target/debug/btcpuzzle.exe" },
+            "args": ["--puzzle", "38"],
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "build: debug"
+        }
+    ]
+}

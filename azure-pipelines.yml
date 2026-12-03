@@ -1,0 +1,26 @@
+trigger:
+  branches:
+    include: [main]
+pr:
+  branches:
+    include: [main]
+jobs:
+  - job: checks
+    pool: { vmImage: ubuntu-24.04 }
+    steps:
+      - pwsh: ./scripts/check.ps1
+        displayName: Format, Clippy, and tests
+  - job: linux_cuda
+    pool: { vmImage: ubuntu-24.04 }
+    steps:
+      - pwsh: ./scripts/package.ps1 -Target linux
+        displayName: Build Linux CUDA 12.8 package
+      - bash: bash scripts/verify-fatbin.sh dist/btcpuzzle-*-linux-x64.tar.gz
+        displayName: Verify CUDA architectures
+  - job: windows_opencl
+    pool: { vmImage: windows-2022 }
+    steps:
+      - pwsh: |
+          $env:BTCPUZZLE_NO_CUDA = '1'
+          ./scripts/package.ps1 -Target windows
+        displayName: Build Windows package (OpenCL)

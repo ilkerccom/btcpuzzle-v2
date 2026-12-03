@@ -1,0 +1,19 @@
+[package]
+name = "btcpuzzle-core"
+description = "secp256k1 math, hashing, addresses and the CPU scanner for the btcpuzzle.info client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+k256 = { version = "0.13", default-features = false, features = ["arithmetic", "std"] }
+sha2 = "0.10"
+ripemd = "0.1"
+bs58 = { version = "0.5", features = ["check"] }
+hex = "0.4"
+ed25519-dalek = "2"
+
+[dev-dependencies]
+rand = "0.8"

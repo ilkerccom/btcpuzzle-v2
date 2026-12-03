@@ -1,0 +1,41 @@
+[package]
+name = "btcpuzzle"
+description = "Official pool client for btcpuzzle.info"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "btcpuzzle"
+path = "src/main.rs"
+
+[dependencies]
+btcpuzzle-core = { path = "../core" }
+clap = { version = "4", features = ["derive", "env"] }
+ureq = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rsa = "0.9"
+sha1 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+ctrlc = { version = "3", features = ["termination"] }
+humantime = "2"
+hex = "0.4"
+opencl3 = "0.12"
+libloading = "0.8"
+sha2 = "0.10"
+rpassword = "7"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Only Windows needs cc (to find the MSVC host compiler for nvcc).
+[target.'cfg(windows)'.build-dependencies]
+cc = "1"
+winresource = "0.1"

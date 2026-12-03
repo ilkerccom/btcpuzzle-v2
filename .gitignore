@@ -1,0 +1,12 @@
+/target
+# Local configuration holds the miner token.
+/pool.conf
+/logs/
+/ranges/
+WINNER_*.txt
+FLAG_*.txt
+*.checkpoint
+__pycache__/
+/dist/
+/docs/
+worker.name

@@ -1,0 +1,115 @@
+{
+    // Ctrl+Shift+B runs the default build; Terminal > Run Task lists them all.
+    "version": "2.0.0",
+    "windows": {
+        "options": {
+            "env": {
+                // rustup installs here; VS Code may start before PATH is refreshed.
+                "PATH": "${env:USERPROFILE}/.cargo/bin;${env:PATH}"
+            }
+        }
+    },
+    "tasks": [
+        {
+            "label": "build: debug",
+            "type": "shell",
+            "command": "cargo build --workspace",
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "build: release",
+            "type": "shell",
+            "command": "cargo build --release --workspace",
+            "group": "build",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "test: all",
+            "type": "shell",
+            "command": "cargo test --workspace --release",
+            "group": { "kind": "test", "isDefault": true },
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "check: clippy",
+            "type": "shell",
+            "command": "cargo clippy --workspace --release -- -D warnings",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "check: python reference",
+            "type": "shell",
+            "command": "python docs/kangaroo_reference.py",
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": []
+        },
+        {
+            "label": "run: puzzle 38 (debug)",
+            "type": "shell",
+            "command": "cargo run -p btcpuzzle -- --puzzle 38",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "run: puzzle 38 (release)",
+            "type": "shell",
+            "command": "cargo run --release -p btcpuzzle -- --puzzle 38",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "run: devices",
+            "type": "shell",
+            "command": "cargo run --release -p btcpuzzle -- devices",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "run: selftest (all devices)",
+            "type": "shell",
+            "command": "cargo run --release -p btcpuzzle -- selftest",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "run: benchmark (range)",
+            "type": "shell",
+            "command": "cargo run --release -p btcpuzzle -- benchmark --seconds 10",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "run: benchmark (kangaroo)",
+            "type": "shell",
+            "command": "cargo run --release -p btcpuzzle -- benchmark --kangaroo --seconds 10",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "dist: windows x64",
+            "type": "shell",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Target windows",
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "dist: linux x64 (docker)",
+            "type": "shell",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Target linux",
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "dist: windows + linux",
+            "type": "shell",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Target all",
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            // Build hash and minisign key come from the offline key folder (scripts/official-release.ps1);
+            // the operator public key comes from crates/client/operator.pub.
+            "label": "dist: official release",
+            "detail": "Signed Windows + Linux packages with the official build hash (stops if anything is unofficial)",
+            "type": "shell",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/official-release.ps1",
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": ["$rustc"]
+        }
+    ]
+}

@@ -1,0 +1,19 @@
+name: Release build rehearsal
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  packages:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: linux }
+          - { os: windows-2022, target: windows }
+    runs-on: ${{ matrix.os }}
+    env:
+      BTCPUZZLE_BUILD_HASH: ${{ secrets.BTCPUZZLE_BUILD_HASH }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build official package without publishing it
+        shell: pwsh
+        run: ./scripts/package.ps1 -Target ${{ matrix.target }} -Official

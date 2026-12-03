@@ -1,0 +1,11 @@
+target/
+dist/
+.git/
+.vscode/
+kangaroo/
+ranges/
+pool.conf
+worker.name
+*.log
+logs/
+**/__pycache__/

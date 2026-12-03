@@ -1,0 +1,32 @@
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request: { branches: [main] }
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: 1.100.0, components: 'clippy,rustfmt' }
+      - shell: pwsh
+        run: ./scripts/check.ps1
+  linux-cuda:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: ./scripts/package.ps1 -Target linux
+      - run: bash scripts/verify-fatbin.sh dist/btcpuzzle-*-linux-x64.tar.gz
+  windows-opencl:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: 1.100.0 }
+      - shell: pwsh
+        run: |
+          $env:BTCPUZZLE_NO_CUDA = '1'
+          ./scripts/package.ps1 -Target windows

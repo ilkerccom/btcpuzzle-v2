@@ -1,0 +1,47 @@
+# btcpuzzle.info client configuration
+# Copy this file to pool.conf and fill in user_token. Keep pool.conf private.
+
+# Required: your miner token from the btcpuzzle.info dashboard
+user_token=
+
+# Worker name: 1-16 letters or digits (empty = random)
+worker_name=
+
+# Puzzle to work on (38 is the test pool)
+target_puzzle=71
+
+# Devices: "all" (every dedicated GPU), or numbers from `btcpuzzle devices`,
+# e.g. 1 for one GPU or 0,2 for two. The v1 setting gpu_index=N also works.
+devices=all
+# Backend: auto, opencl, cuda or cpu
+backend=auto
+# With several devices:
+#   separate = every device is its own worker (name + g0, g1, ...) with its own range
+#   shared   = all devices scan one range together (one worker)
+gpu_mode=separate
+# CPU threads for the CPU backend (0 = all)
+cpu_threads=0
+
+# Untrusted computer: with a public_key, found keys are RSA-encrypted before they
+# leave this computer and the range is partly hidden. Empty = off.
+# Put the PEM on one line and replace its line breaks with | (or @).
+# Use at least 2048 bits (4096 recommended; 1024-bit keys work with a warning):
+#   openssl genrsa -out private.pem 4096 && openssl rsa -in private.pem -pubout
+# Keep private.pem safe: only it can decrypt a found key (see README).
+public_key=
+
+# Telegram notifications: on when both values are set
+telegram_token=
+telegram_chat_id=
+
+# API share (custom webhook): on when the URL is set
+api_share_url=
+
+# Store the RSA-encrypted key on your btcpuzzle.info account (needs public_key)
+save_key=false
+
+# Other settings
+# custom_range: none, a HEX prefix such as 2D, or start:end such as 3400000:38FFFFF
+custom_range=none
+# Pool API (leave as it is; https only, http only for localhost test pools)
+# api_url=https://btcpuzzle.info/api

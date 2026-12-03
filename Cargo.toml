@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/client"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["Ilker Cindik"]
+repository = "https://github.com/ilkerccom/btcpuzzle-v2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+# Keep the math fast in debug test runs too.
+[profile.dev.package.btcpuzzle-core]
+opt-level = 3
