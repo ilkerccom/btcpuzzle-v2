@@ -986,6 +986,50 @@ mod tests {
     }
 
     #[test]
+    fn live_puzzle_71_ranges_tile_the_puzzle() {
+        // Puzzle 71 as the pool serves it (2026-12-04): pool hex 4000000..7ffffff,
+        // workload 00000000000 / 1fffffffffff, rangesPerKey 2, so the pool hands out
+        // every other hex and each range covers two of them (2^45 keys).
+        let job = |hex: &str| {
+            decode_job(
+                RangeResponse {
+                    hex: hex.into(),
+                    puzzle_code: 71,
+                    workload_start: "00000000000".into(),
+                    workload_end: "1fffffffffff".into(),
+                    target_address: "1PWo3JeB9jrGwfHDNpdGK54CRas7fsVzXU".into(),
+                    proof_of_work_addresses: vec![],
+                },
+                "w",
+                71,
+            )
+            .unwrap()
+        };
+        let last_key = |j: &Job| j.range.start.add_u128(j.range.count - 1).0;
+
+        // The first range starts at the puzzle's first key, the last one ends at its last key.
+        let first = job("4000000");
+        assert_eq!(
+            first.range.start,
+            U256::from_hex("400000000000000000").unwrap()
+        );
+        assert_eq!(first.range.count, 35_184_372_088_832);
+        let last = job("7FFFFFE");
+        assert_eq!(
+            last_key(&last),
+            U256::from_hex("7fffffffffffffffff").unwrap()
+        );
+
+        // Neighbouring ranges meet exactly: no gap, no overlap.
+        for hex in ["4000000", "5A1B2C2", "7FFFFFC"] {
+            let a = job(hex);
+            let next = format!("{:X}", u64::from_str_radix(hex, 16).unwrap() + 2);
+            let b = job(&next);
+            assert_eq!(last_key(&a).add_u128(1).0, b.range.start, "{hex} -> {next}");
+        }
+    }
+
+    #[test]
     fn winner_file_is_never_replaced() {
         let addr = format!("1T{}", &guid()[..6]);
         let a = write_winner_file(&addr, "first").unwrap();

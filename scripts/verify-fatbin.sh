@@ -11,7 +11,17 @@ docker run --rm -v "$repo:/src:ro" "$image" bash -ceu '
   tar -xzf "/src/dist/'"$archive_name"'" -C /tmp/package
   binary=$(find /tmp/package -type f -name btcpuzzle -print -quit)
   test -n "$binary"
-  listing=$(cuobjdump --list-elf "$binary"; cuobjdump --list-ptx "$binary")
+  # The kernel is embedded as data (include_bytes), not in an .nv_fatbin section, so
+  # cuobjdump cannot find it in the binary itself: cut the fatbin out by its magic
+  # (50 ED 55 BA; header size at +6, payload size at +8), as verify-fatbin.ps1 does.
+  offset=$(LC_ALL=C grep -obUaP "\x50\xED\x55\xBA" "$binary" | head -n 1 | cut -d: -f1 || true)
+  test -n "$offset" || { echo "CUDA fatbin magic 50 ED 55 BA was not found" >&2; exit 1; }
+  header=$(od -An -t u2 -j $((offset + 6)) -N 2 "$binary" | tr -d " ")
+  payload=$(od -An -t u8 -j $((offset + 8)) -N 8 "$binary" | tr -d " ")
+  size=$((header + payload))
+  tail -c +$((offset + 1)) "$binary" | head -c "$size" > /tmp/kernels.fatbin
+  test "$(stat -c %s /tmp/kernels.fatbin)" -eq "$size" || { echo "the CUDA fatbin header has an invalid length" >&2; exit 1; }
+  listing=$(cuobjdump --list-elf /tmp/kernels.fatbin; cuobjdump --list-ptx /tmp/kernels.fatbin)
   for target in sm_61 sm_70 sm_75 sm_80 sm_86 sm_89 sm_90 sm_120; do
     grep -q "$target" <<<"$listing" || { echo "missing $target" >&2; exit 1; }
   done
