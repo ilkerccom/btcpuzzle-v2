@@ -73,8 +73,21 @@ struct Job {
 }
 
 fn decode_job(resp: RangeResponse, worker: &str, puzzle: u32) -> Result<Job, String> {
-    let start = U256::from_hex(&format!("{}{}", resp.hex, resp.workload_start))?;
-    let end = U256::from_hex(&format!("{}{}", resp.hex, resp.workload_end))?;
+    // The keys of a range are hex * 16^len(workloadStart) + workloadStart to the
+    // same base + workloadEnd (the legacy client's "start:+end"). workloadEnd is a
+    // number added to the base, not a suffix: a custom workload is one digit
+    // longer than workloadStart (e.g. 0000000000 / 3ffffffffff), and gluing it to
+    // the hex made the range about 16 times the size of the whole puzzle.
+    let base = U256::from_hex(&format!(
+        "{}{}",
+        resp.hex,
+        "0".repeat(resp.workload_start.len())
+    ))?;
+    let (start, over_start) = base.add(&U256::from_hex(&resp.workload_start)?);
+    let (end, over_end) = base.add(&U256::from_hex(&resp.workload_end)?);
+    if over_start || over_end {
+        return Err(format!("range is outside the key space (hex {})", resp.hex));
+    }
     if end < start {
         return Err(format!("range end is below its start (hex {})", resp.hex));
     }
@@ -934,6 +947,42 @@ mod tests {
             U256::from_hex("3AB844300000000000").unwrap()
         );
         assert_eq!(job.range.count, 1u128 << 44);
+    }
+
+    #[test]
+    fn a_custom_workload_is_added_to_the_range_not_appended() {
+        // The example of the pool's API documentation: workloadEnd is one digit
+        // longer than workloadStart (puzzle 71 with ranges of 2^42 keys).
+        let resp = RangeResponse {
+            hex: "3AB8443".into(),
+            puzzle_code: 71,
+            workload_start: "0000000000".into(),
+            workload_end: "3ffffffffff".into(),
+            target_address: "1MVDYgVaSN6iKKEsbzRUAYFrYJadLYZvvZ".into(),
+            proof_of_work_addresses: vec!["1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH".into()],
+        };
+        let job = decode_job(resp, "w", 71).unwrap();
+        assert_eq!(
+            job.range.start,
+            U256::from_hex("3AB84430000000000").unwrap()
+        );
+        assert_eq!(job.range.count, 1u128 << 42);
+
+        // Ranges of 2^45 keys on 11 workload digits (35,184,372,088,832 keys).
+        let resp = RangeResponse {
+            hex: "5A1B2C3".into(),
+            puzzle_code: 71,
+            workload_start: "00000000000".into(),
+            workload_end: "1fffffffffff".into(),
+            target_address: "1MVDYgVaSN6iKKEsbzRUAYFrYJadLYZvvZ".into(),
+            proof_of_work_addresses: vec![],
+        };
+        let job = decode_job(resp, "w", 71).unwrap();
+        assert_eq!(
+            job.range.start,
+            U256::from_hex("5A1B2C300000000000").unwrap()
+        );
+        assert_eq!(job.range.count, 35_184_372_088_832);
     }
 
     #[test]
