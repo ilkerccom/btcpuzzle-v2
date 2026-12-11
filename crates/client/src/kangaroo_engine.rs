@@ -190,8 +190,11 @@ impl KangarooEngine for CpuEngine {
 
 // ---------------------------------------------------------------- GPU
 
-/// Kangaroos per work item; must match the kernel's KGROUP.
+/// Kangaroos per work item of kernel A `kangaroo`; must match the kernel's KGROUP.
 pub const KGROUP: usize = 128;
+/// Kangaroos per work item of the CUDA kernel `kangaroo_small`; must match
+/// the kernel's KGROUP_SMALL.
+pub const KGROUP_SMALL: usize = 12;
 /// Words per jump-table record (must match the kernel's JT_WORDS).
 pub const JT_WORDS: usize = 32;
 /// Words per output record (must match the kernel's REC_WORDS).
@@ -246,6 +249,10 @@ pub trait GpuKangarooOps: Send {
     fn local_size(&self) -> usize;
     /// Suggested number of work items for this device.
     fn suggested_items(&self) -> usize;
+    /// Kangaroos per work item of the kernel in use.
+    fn kgroup(&self) -> usize {
+        KGROUP
+    }
     /// Creates the state arrays (in [`STATE_WORDS`] order) and the jump table.
     fn upload(&mut self, n: usize, state: &[Vec<u32>], jt: &[u32]) -> Result<(), String>;
     /// Runs kernel A (`kangaroo`) and then kernel B (`kangaroo_dist`).
@@ -327,19 +334,19 @@ fn state_of(kg: &Kangaroo) -> [Vec<u32>; 6] {
 /// Largest kangaroo count the device handles well (a multiple of the group size).
 pub fn gpu_capacity<G: GpuKangarooOps>(ops: &G) -> usize {
     let l = ops.local_size().max(1);
-    (ops.suggested_items() / l).max(1) * l * KGROUP
+    (ops.suggested_items() / l).max(1) * l * ops.kgroup()
 }
 
 /// Rounds `n` down to a count the kernel layout supports: whole work items
-/// of KGROUP kangaroos, and whole work groups when there are enough items
+/// of `kgroup` kangaroos, and whole work groups when there are enough items
 /// (small pool caps run with smaller groups, see [`launch_local`]).
-pub fn gpu_usable(n: usize, local: usize) -> usize {
-    let items = n / KGROUP;
+pub fn gpu_usable(n: usize, local: usize, kgroup: usize) -> usize {
+    let items = n / kgroup;
     let local = local.max(1);
     if items >= local {
-        (items / local) * local * KGROUP
+        (items / local) * local * kgroup
     } else {
-        items * KGROUP
+        items * kgroup
     }
 }
 
@@ -372,7 +379,7 @@ impl<G: GpuKangarooOps> GpuEngine<G> {
         table: &JumpTable,
     ) -> Result<GpuEngine<G>, String> {
         let n = herd.len();
-        if n == 0 || !n.is_multiple_of(KGROUP) {
+        if n == 0 || !n.is_multiple_of(ops.kgroup()) {
             return Err(format!("kangaroo count {n} does not fit the GPU layout"));
         }
         let mut state: Vec<Vec<u32>> = STATE_WORDS.iter().map(|w| vec![0u32; w * n]).collect();
@@ -554,6 +561,13 @@ impl GpuOpsBox {
             GpuOpsBox::Cuda(o) => o.local_size(),
         }
     }
+
+    fn kgroup(&self) -> usize {
+        match self {
+            GpuOpsBox::Ocl(o) => o.kgroup(),
+            GpuOpsBox::Cuda(o) => o.kgroup(),
+        }
+    }
 }
 
 /// A device that runs kangaroos: the CPU, or a GPU from the device list.
@@ -628,8 +642,8 @@ impl KDevice {
         Ok(match self {
             KDevice::Cpu { .. } => n,
             KDevice::Gpu { ops, .. } => {
-                let local = ops.as_ref().unwrap().local();
-                gpu_usable(n, local)
+                let o = ops.as_ref().unwrap();
+                gpu_usable(n, o.local(), o.kgroup())
             }
         })
     }

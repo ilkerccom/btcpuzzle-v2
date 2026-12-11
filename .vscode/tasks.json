@@ -9,6 +9,14 @@
             }
         }
     },
+    "osx": {
+        "options": {
+            "env": {
+                // rustup installs here; VS Code started from the Dock may not have it in PATH.
+                "PATH": "${env:HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:${env:PATH}"
+            }
+        }
+    },
     "tasks": [
         {
             "label": "build: debug",
@@ -100,6 +108,68 @@
             "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -Target all",
             "options": { "cwd": "${workspaceFolder}" },
             "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "dist: macos arm64",
+            "detail": "On a Mac: dist/btcpuzzle-<version>-macos-arm64.tar.gz (needs PowerShell 7: brew install powershell)",
+            "type": "shell",
+            "command": "pwsh -NoProfile -File scripts/package.ps1 -Target macos",
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": ["$rustc"]
+        },
+        // macOS (Apple silicon): the GPU runs through Apple's OpenCL, there is no CUDA.
+        {
+            "label": "mac: devices",
+            "detail": "Lists the Apple GPU (OpenCL) and shows the CPU name",
+            "type": "shell",
+            "command": "cargo run --release -p btcpuzzle -- devices",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "mac: selftest (GPU, OpenCL)",
+            "detail": "Range and kangaroo kernels on the Apple GPU, checked against the CPU",
+            "type": "shell",
+            "command": "cargo run --release -p btcpuzzle -- selftest --backend opencl",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "mac: selftest (CPU)",
+            "type": "shell",
+            "command": "cargo run --release -p btcpuzzle -- selftest --backend cpu --bits 24",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "mac: benchmark range (GPU)",
+            "type": "shell",
+            "command": "cargo run --release -p btcpuzzle -- benchmark --backend opencl --seconds 15",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "mac: benchmark kangaroo (GPU)",
+            "type": "shell",
+            "command": "cargo run --release -p btcpuzzle -- benchmark --kangaroo --backend opencl --seconds 15",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "mac: benchmark range (CPU)",
+            "type": "shell",
+            "command": "cargo run --release -p btcpuzzle -- benchmark --backend cpu --seconds 15",
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "mac: run puzzle 38 (GPU)",
+            "detail": "Test pool; caffeinate keeps the Mac awake while it runs",
+            "type": "shell",
+            "command": "cargo build --release -p btcpuzzle && caffeinate -i ./target/release/btcpuzzle --puzzle 38 --backend opencl",
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "mac: test all",
+            "detail": "Everything a Mac should pass, in order: unit tests, devices, GPU selftest, CPU selftest",
+            "dependsOrder": "sequence",
+            "dependsOn": ["test: all", "mac: devices", "mac: selftest (GPU, OpenCL)", "mac: selftest (CPU)"],
+            "problemMatcher": []
         },
         {
             // Build hash and minisign key come from the offline key folder (scripts/official-release.ps1);

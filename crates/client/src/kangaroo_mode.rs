@@ -446,11 +446,16 @@ fn open_job(
 ) -> Result<(KangarooJob, Affine, Vec<Kangaroo>), String> {
     let ck_path = checkpoint_path(ctx.cfg);
     let mut ck = load_checkpoint(&ck_path).filter(|c| c.epoch == params.epoch);
-    let wanted = (dev.capacity()? as u64)
-        .min(params.max_kangaroos_per_job)
-        .max(1);
+    let capacity = dev.capacity()? as u64;
     let job = loop {
         let resume = ck.as_ref().map(|c| c.job_id.as_str());
+        // A resumed job asks for its saved herd, so that no saved kangaroo is
+        // dropped when the device's layout changed (e.g. after an update).
+        let wanted = ck
+            .as_ref()
+            .map_or(capacity, |c| c.kangaroos.len() as u64)
+            .min(params.max_kangaroos_per_job)
+            .max(1);
         match ctx.api.kangaroo_job(
             ctx.cfg.target_puzzle,
             ctx.security_hash,

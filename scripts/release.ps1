@@ -1,5 +1,5 @@
 param(
-    [ValidateSet("windows", "linux", "all")][string]$Target = "all",
+    [ValidateSet("windows", "linux", "macos", "all")][string]$Target = "all",
     [Parameter(Mandatory=$true)][string]$MinisignSecretKey,
     [Parameter(Mandatory=$true)][string]$MinisignPublicKey,
     [string]$Minisign = "minisign"

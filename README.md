@@ -2,16 +2,28 @@
 
 Official pool client for [btcpuzzle.info](https://btcpuzzle.info). It is written from scratch in Rust and licensed under GPLv3.
 
-- **Range puzzles** run on NVIDIA (CUDA or OpenCL), AMD and Intel (OpenCL) GPUs and on the CPU. Several GPUs can work at once.
+- **Range puzzles** run on NVIDIA (CUDA or OpenCL), AMD and Intel (OpenCL) GPUs, on the GPU of Apple silicon Macs (M1 to M4, OpenCL) and on the CPU. Several GPUs can work at once.
 - **Kangaroo puzzles** run on the same devices. The pool chooses the mode per puzzle, so there is nothing to set.
 - **Upgrading from v1** needs no changes: v1 `pool.conf` files, environment variables, command-line flags and Docker start commands keep working (see [Upgrading from v1](#upgrading-from-v1)).
 
-Measured speeds on an RTX 3090: range 2.2 Gkey/s (CUDA) and 2.0 Gkey/s (OpenCL); kangaroo 3.1 Gstep/s (CUDA) and 2.2 Gstep/s (OpenCL). Ryzen 9 9950X3D (32 threads): range 108 Mkey/s.
+Measured speeds (`btcpuzzle benchmark`, and `--kangaroo` for kangaroo steps):
+
+| Device | Backend | Range | Kangaroo |
+|---|---|---|---|
+| NVIDIA RTX 3090 | CUDA | 2.2 Gkey/s | 3.4 Gstep/s |
+| NVIDIA RTX 4080 (320 W limit) | CUDA | 3.8 Gkey/s | 5.3 Gstep/s |
+| NVIDIA RTX 4090 (450 W limit) | CUDA | 5.1 Gkey/s | 7.5 Gstep/s |
+| NVIDIA RTX 5080 (290 W limit) | CUDA | 4.25 Gkey/s | 5.6 Gstep/s |
+| NVIDIA RTX 5090 (500 W limit) | CUDA | 7.77 Gkey/s | 10.1 Gstep/s |
+| NVIDIA RTX 3090 | OpenCL | 2.0 Gkey/s | 2.2 Gstep/s |
+| Apple M2 Pro, 19-core GPU | OpenCL | 233 Mkey/s | 234 Mstep/s |
+| AMD Ryzen 9 9950X3D, 32 threads | CPU | 108 Mkey/s | not measured |
+| Apple M2 Pro, 12 cores | CPU | 20 Mkey/s | 73 Mstep/s |
 
 ## Quick start
 
 1. Download the release for your system and unpack it.
-2. Run `btcpuzzle` (on Windows, `btcpuzzle.exe`).
+2. Run `btcpuzzle` (on Windows, `btcpuzzle.exe`). On a Mac, see [macOS](#macos) first.
 3. On the first run it asks for your **miner token** (from your btcpuzzle.info dashboard; the input is hidden) and a puzzle number, then writes `pool.conf`.
 
 That's all. To change settings later, edit `pool.conf`; [pool.conf.example](pool.conf.example) explains every option. Puzzle **38** is the test pool: use it to check a new setup, including notifications and key encryption.
@@ -109,6 +121,44 @@ For puzzles whose public key is known, the pool runs a shared kangaroo search. Y
 - The client verifies the operator's signature on the parameters and on every base, and refuses unsigned work. It prints the operator key fingerprint at start: compare it with the one on btcpuzzle.info. The official one is **`5B53-0434-B750-28C7-ABC4`**.
 - Progress is saved in `kangaroo/` (checkpoint, sent-DP journal, unsent DPs). After a restart the client continues the same job, and DPs that could not be sent are sent first.
 
+### Kangaroo settings on NVIDIA GPUs
+
+The client chooses the kangaroo layout of an NVIDIA card by itself. There is nothing to set. The deciding value is the card's *persisting L2 cache*, which the driver reports:
+
+| Card | Persisting L2 | Kangaroos per thread | Threads per SM | L2 kept | Kangaroos |
+|---|---|---|---|---|---|
+| RTX 30 series (3090: 4 MB) | below 16 MB | 128 | 512 | no | 5.4 M on a 3090 |
+| RTX 40 and 50 series (4090: 49 MB, 5090: 60 MB) | 16 MB or more | 12 | 448, and 64 for inversions | yes | 0.69 M on a 4090, 0.91 M on a 5090 |
+
+On the RTX 40 and 50 series the walk is limited by memory, not by the arithmetic. With a herd whose state stays in the L2 cache it runs much faster. There the field inversions run on two separate warps of each block while the other threads walk, so the walk does not wait for them (measured: RTX 4090 about 7.5 instead of 3.8 Gstep/s, RTX 5090 10.1 instead of 5.9). On the RTX 30 series the L2 cache is too small for that, and the large layout stays faster.
+
+To try other values, for example on a card that is not in the table, set these environment variables (each one alone is enough):
+
+| Variable | Values | Default |
+|---|---|---|
+| `BTCPUZZLE_KANG_GROUP` | `small` (12 per thread) or `large` (128 per thread) | from the persisting L2 size |
+| `BTCPUZZLE_KANG_PER_SM` | threads per SM, e.g. `256` | as in the table |
+| `BTCPUZZLE_KANG_BLOCK` | threads per block: `128`, `256` or `512` | 512 |
+| `BTCPUZZLE_KANG_L2` | `0` turns the L2 cache window off | on with small groups |
+| `BTCPUZZLE_KANG_TURBO` | `0`: small groups without the inversion warps (also when `PER_SM` or `BLOCK` is set) | on with small groups |
+
+Compare with `btcpuzzle benchmark --kangaroo`, and run `btcpuzzle selftest` after a change.
+
+## macOS
+
+The macOS package (`btcpuzzle-<version>-macos-arm64.tar.gz`) is for Macs with Apple silicon (M1, M2, M3, M4) and macOS 11 or later. The GPU runs through Apple's OpenCL, which is part of macOS: there is nothing to install. CUDA does not exist on macOS. `btcpuzzle devices` lists the GPU (for example "Apple M2"); `--backend cpu` uses the CPU cores instead.
+
+The package is not notarized by Apple, so macOS blocks it on the first start ("cannot be opened because the developer cannot be verified"). Check the archive first (see [Security notes](#security-notes)), then unpack it in Terminal and clear the download flag:
+
+```
+tar -xzf btcpuzzle-<version>-macos-arm64.tar.gz
+cd btcpuzzle-<version>-macos-arm64
+xattr -d com.apple.quarantine btcpuzzle
+./btcpuzzle
+```
+
+Keep the Mac from sleeping while it works, for example with `caffeinate -i ./btcpuzzle`.
+
 ## Docker
 
 ```
@@ -148,6 +198,7 @@ docker run --gpus all btcpuzzle selftest
   ```
   minisign -Vm SHA256SUMS.txt -P RWQKmbP3AC+1IGbzvf+7JDKWBNpxusGpSyK6xNeGludg0C86BWlg3qQN
   sha256sum -c SHA256SUMS.txt                          (Linux)
+  shasum -a 256 -c SHA256SUMS.txt                      (macOS)
   Get-FileHash <archive> -Algorithm SHA256             (Windows: compare with SHA256SUMS.txt)
   ```
 
@@ -164,7 +215,7 @@ cargo test --workspace
 
 The binary is `target/release/btcpuzzle`.
 
-**Release packages.** `scripts/package.ps1 -Target windows|linux|all` builds `dist/btcpuzzle-<version>-windows-x64.zip` and `dist/btcpuzzle-<version>-linux-x64.tar.gz` (Linux inside Docker, CUDA 12.8), each with README, LICENSE, `pool.conf.example` and `SHA256SUMS.txt`. Official builds set `BTCPUZZLE_BUILD_HASH` at compile time (for Docker: `docker build --build-arg BTCPUZZLE_BUILD_HASH=...`); without it the client says "Unofficial build".
+**Release packages.** `scripts/package.ps1 -Target windows|linux|all` builds `dist/btcpuzzle-<version>-windows-x64.zip` and `dist/btcpuzzle-<version>-linux-x64.tar.gz` (Linux inside Docker, CUDA 12.8). On a Mac, `scripts/package.ps1 -Target macos` (PowerShell 7, `brew install powershell`) builds `dist/btcpuzzle-<version>-macos-arm64.tar.gz` for Apple silicon, without CUDA. Each package comes with README, LICENSE, `pool.conf.example` and `SHA256SUMS.txt`. Official builds set `BTCPUZZLE_BUILD_HASH` at compile time (for Docker: `docker build --build-arg BTCPUZZLE_BUILD_HASH=...`); without it the client says "Unofficial build".
 
 Official releases are made with `scripts/release.ps1` (see [Official releases](#official-releases)). It refuses `BTCPUZZLE_OPERATOR_KEY`, creates one checksum file for both archives, signs it with the release key and verifies the signature.
 

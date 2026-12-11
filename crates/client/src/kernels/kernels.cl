@@ -999,6 +999,22 @@ KERNEL void scan(GLOBAL u32 *RESTRICT cx, GLOBAL u32 *RESTRICT cy,
 #ifndef KGROUP
 #define KGROUP 128
 #endif
+// CUDA also builds kernel A with small groups (`kangaroo_small`): on GPUs
+// whose persisting L2 cache holds the whole herd (RTX 40/50: 49-60 MB) the
+// state then stays in L2 (RTX 4090: 7.5 against 3.8 Gstep/s, with
+// block_inv and 512 threads per SM).
+#ifndef KGROUP_SMALL
+#define KGROUP_SMALL 12
+#endif
+// 1: kangaroo_small shares one field inversion per block (block_inv).
+#ifndef KANG_BINV
+#define KANG_BINV 1
+#endif
+// 1: kangaroo_small loads the next kangaroo of the group while it computes
+// the current one.
+#ifndef KANG_PF
+#define KANG_PF 1
+#endif
 #define REC_WORDS 26
 #define KF_NEG 1u
 #define KF_FROZEN 2u
@@ -1107,6 +1123,16 @@ FN void emit(u32 type, u32 k, const fe *x, const fe *d, const fe *a,
 #define JR_DP 0x2000u
 #define JR_PEND 0xFFFFu
 #define JR_DEAD 0xFFFEu
+// The jump records are written once and read once: on CUDA they bypass the
+// caches (evict-first), so they do not push the kangaroo state out of L2.
+#if defined(__CUDACC__)
+#define JL_STORE(p, v) __stcs((p), (v))
+#define JL_LOAD(p) __ldcs(p)
+#else
+#define JL_STORE(p, v) (*(p) = (v))
+#define JL_LOAD(p) (*(p))
+#endif
+
 // DP x records of kernel A: k, step, x[8].
 #define DPX_WORDS 10
 
@@ -1115,6 +1141,81 @@ FN void emit(u32 type, u32 k, const fe *x, const fe *d, const fe *a,
 // 1.74 Gstep/s on an RTX 3090), while the range scan is slower without inlining.
 #if defined(__CUDACC__)
 #define fe_inv_walk fe_inv_gcd
+
+FN fe fe_shfl_up(fe a, int o) {
+    fe r;
+    #pragma unroll
+    for (int w = 0; w < 8; w++) r.d[w] = __shfl_up_sync(0xFFFFFFFFu, a.d[w], o);
+    return r;
+}
+FN fe fe_shfl_down(fe a, int o) {
+    fe r;
+    #pragma unroll
+    for (int w = 0; w < 8; w++) r.d[w] = __shfl_down_sync(0xFFFFFFFFu, a.d[w], o);
+    return r;
+}
+FN fe fe_shfl_idx(fe a, int l) {
+    fe r;
+    #pragma unroll
+    for (int w = 0; w < 8; w++) r.d[w] = __shfl_sync(0xFFFFFFFFu, a.d[w], l);
+    return r;
+}
+
+// Products of the other lanes of the warp: *pex of the lanes below, *sex of
+// the lanes above (one where there are none).
+FN void warp_excl(fe a, fe one, fe *pex, fe *sex) {
+    int lane = threadIdx.x & 31;
+    fe pre = a, suf = a;
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        fe v = fe_shfl_up(pre, o);
+        fe u = fe_shfl_down(suf, o);
+        if (lane >= o) pre = fe_mul(pre, v);
+        if (lane + o < 32) suf = fe_mul(suf, u);
+    }
+    fe p = fe_shfl_up(pre, 1);
+    fe q = fe_shfl_down(suf, 1);
+    *pex = lane == 0 ? one : p;
+    *sex = lane == 31 ? one : q;
+}
+
+// 1/a for every thread of the block with a single field inversion
+// (Montgomery's trick across the threads). Every thread of the block must
+// call it, the block size a multiple of 32, and no a zero. The inverse is
+// unique, so the result equals fe_inv_gcd(a) as a field element (it need not
+// be canonical; the walk canonicalizes what it stores). With one inversion
+// per block instead of one per warp, the inversion no longer dominates the
+// walk with small groups. (Splitting the block into groups with their own
+// inversions and barriers was slower on an RTX 4090 and 5090.)
+static __device__ __noinline__ fe block_inv(fe a) {
+    __shared__ fe s_tot[32];
+    __shared__ fe s_inv[32];
+    fe one;
+    #pragma unroll
+    for (int w = 0; w < 8; w++) one.d[w] = 0;
+    one.d[0] = 1;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    fe pex, sex;
+    warp_excl(a, one, &pex, &sex);
+    if (lane == 31) s_tot[warp] = fe_mul(pex, a);
+    __syncthreads();
+    if (warp == 0) {
+        fe w = lane < nw ? s_tot[lane] : one;
+        fe p2, q2;
+        warp_excl(w, one, &p2, &q2);
+        fe tot = fe_shfl_idx(fe_mul(p2, w), 31);
+#ifdef KANG_FAKEINV // timing experiments only: wrong results
+        fe inv = tot;
+#else
+        fe inv = fe_inv_gcd(tot);
+#endif
+        if (lane < nw) s_inv[lane] = fe_mul(inv, fe_mul(p2, q2));
+    }
+    __syncthreads();
+    fe r = fe_mul(s_inv[warp], fe_mul(pex, sex));
+    __syncthreads(); // s_tot and s_inv are reused by the next call
+    return r;
+}
 #else
 __attribute__((noinline)) static fe fe_inv_walk(fe a) { return fe_inv(a); }
 #endif
@@ -1129,13 +1230,24 @@ __attribute__((noinline)) static fe fe_inv_walk(fe a) { return fe_inv(a); }
 #else
 #define KANG_BOUNDS
 #endif
-KERNEL KANG_BOUNDS void kangaroo(GLOBAL u32 *RESTRICT kx, GLOBAL u32 *RESTRICT ky,
-                     GLOBAL u32 *RESTRICT kf, GLOBAL const u32 *RESTRICT jt,
-                     u32 jmask, u32 dp_bits, u32 audit_bits, u32 check_bits,
-                     u32 n, u32 steps, GLOBAL u16 *RESTRICT jl,
-                     volatile GLOBAL u32 *dpx_count, GLOBAL u32 *dpx, u32 dpx_max) {
+#define KANG_A_PARAMS GLOBAL u32 *RESTRICT kx, GLOBAL u32 *RESTRICT ky, \
+    GLOBAL u32 *RESTRICT kf, GLOBAL const u32 *RESTRICT jt, \
+    u32 jmask, u32 dp_bits, u32 audit_bits, u32 check_bits, \
+    u32 n, u32 steps, GLOBAL u16 *RESTRICT jl, \
+    volatile GLOBAL u32 *dpx_count, GLOBAL u32 *dpx, u32 dpx_max
+#if defined(__CUDACC__)
+// KG kangaroos per work item; the kernels below instantiate it. BINV: one
+// inversion per block (block_inv) instead of one per thread. PF: load the
+// next kangaroo's state ahead.
+template <int KG, int BINV, int PF>
+static __device__ __forceinline__ void kangaroo_walk(KANG_A_PARAMS) {
+#else
+#define KG KGROUP
+#define PF 0
+KERNEL KANG_BOUNDS void kangaroo(KANG_A_PARAMS) {
+#endif
     u32 t = GID0;
-    u32 T = n / KGROUP;
+    u32 T = n / KG;
 #if defined(__CUDACC__)
     // The x and y of the jumps in shared memory (up to SJT_MAX jumps, 32 KB):
     // every lane reads another jump, and from global memory these gathers
@@ -1158,7 +1270,7 @@ KERNEL KANG_BOUNDS void kangaroo(GLOBAL u32 *RESTRICT kx, GLOBAL u32 *RESTRICT k
     // field inversion) and, while doing so, accumulates the products of the
     // next step in that new order, in place. So the direction alternates and
     // a step needs no separate forward pass.
-    fe pre[KGROUP];
+    fe pre[KG];
     fe one;
     #pragma unroll
     for (int w = 0; w < 8; w++) one.d[w] = 0;
@@ -1166,7 +1278,7 @@ KERNEL KANG_BOUNDS void kangaroo(GLOBAL u32 *RESTRICT kx, GLOBAL u32 *RESTRICT k
 
     // Products for the first step (the host may have changed kangaroos).
     fe acc = one;
-    for (int i = 0; i < KGROUP; i++) {
+    for (int i = 0; i < KG; i++) {
         u32 k = (u32)i * T + t;
         u32 f0 = kf[k];
         if (!(f0 & (KF_FROZEN | KF_ADEAD))) {
@@ -1180,18 +1292,52 @@ KERNEL KANG_BOUNDS void kangaroo(GLOBAL u32 *RESTRICT kx, GLOBAL u32 *RESTRICT k
     int up = 0; // slots in descending order first (accumulated ascending)
     for (u32 s = 0; s < steps; s++) {
         int more = s + 1 < steps;
+#if defined(__CUDACC__)
+        // The block size is the same for every thread, so all of a block
+        // take the same branch (block_inv needs whole warps).
+        fe r = (BINV && (LSIZE0 & 31) == 0) ? block_inv(acc) : fe_inv_walk(acc);
+#else
         fe r = fe_inv_walk(acc);
+#endif
         fe nacc = one;
-        for (int c = 0; c < KGROUP; c++) {
-            int slot = up ? c : KGROUP - 1 - c;
+        // PF: the state of the next kangaroo of the group, loaded while the
+        // current one is computed (more loads in flight per thread). Only
+        // this thread writes these kangaroos, so the values are current.
+        u32 pf_f = 0;
+        fe pf_x, pf_y;
+        if (PF) {
+            u32 k0 = (u32)(up ? 0 : KG - 1) * T + t;
+            pf_f = kf[k0];
+            pf_x = load_soa(kx, k0, n);
+            pf_y = load_soa(ky, k0, n);
+        }
+        for (int c = 0; c < KG; c++) {
+            int slot = up ? c : KG - 1 - c;
             u32 k = (u32)slot * T + t;
-            u32 flags = kf[k], flags0 = flags;
+            u32 flags;
+            fe x, y;
+            if (PF) {
+                flags = pf_f;
+                x = pf_x;
+                y = pf_y;
+                if (c + 1 < KG) {
+                    u32 k1 = (u32)(up ? c + 1 : KG - 2 - c) * T + t;
+                    pf_f = kf[k1];
+                    pf_x = load_soa(kx, k1, n);
+                    pf_y = load_soa(ky, k1, n);
+                }
+            } else {
+                flags = kf[k];
+            }
+            u32 flags0 = flags;
             if (flags & (KF_FROZEN | KF_ADEAD)) {
                 pre[slot] = nacc;
                 continue;
             }
-            fe x = load_soa(kx, k, n);
-            fe y = load_soa(ky, k, n);
+            if (!PF) {
+                x = load_soa(kx, k, n);
+                y = load_soa(ky, k, n);
+            }
             u32 ahead = flags >> KF_ASHIFT; // look-ahead additions made so far
             u32 j = (x.d[0] + ahead) & jmask;
             fe px = LJT(j, JT_X);
@@ -1199,7 +1345,7 @@ KERNEL KANG_BOUNDS void kangaroo(GLOBAL u32 *RESTRICT kx, GLOBAL u32 *RESTRICT k
             fe x3 = x;
             if (!fe_eq(&px, &x)) { // +-J exactly: retire (as the CPU walk)
                 fe dx = fe_sub(px, x);
-                fe ik = (c < KGROUP - 1) ? fe_mul(r, pre[up ? slot + 1 : slot - 1]) : r;
+                fe ik = (c < KG - 1) ? fe_mul(r, pre[up ? slot + 1 : slot - 1]) : r;
                 r = fe_mul(r, dx);
                 fe py = LJT(j, JT_Y);
                 fe lam = fe_mul(fe_sub(py, y), ik);
@@ -1240,7 +1386,7 @@ KERNEL KANG_BOUNDS void kangaroo(GLOBAL u32 *RESTRICT kx, GLOBAL u32 *RESTRICT k
                     flags &= ~(0xFFFu << KF_ASHIFT);
                 }
             }
-            jl[(u64)s * n + k] = (u16)rec;
+            JL_STORE(&jl[(u64)s * n + k], (u16)rec);
             if (rec == JR_DEAD) {
                 flags |= KF_ADEAD;
             } else if (more) {
@@ -1254,6 +1400,217 @@ KERNEL KANG_BOUNDS void kangaroo(GLOBAL u32 *RESTRICT kx, GLOBAL u32 *RESTRICT k
         up = !up;
     }
 }
+#if defined(__CUDACC__)
+#define KANG_A_ARGS kx, ky, kf, jt, jmask, dp_bits, audit_bits, check_bits, n, steps, jl, \
+    dpx_count, dpx, dpx_max
+KERNEL KANG_BOUNDS void kangaroo(KANG_A_PARAMS) { kangaroo_walk<KGROUP, 0, 0>(KANG_A_ARGS); }
+KERNEL KANG_BOUNDS void kangaroo_small(KANG_A_PARAMS) {
+    kangaroo_walk<KGROUP_SMALL, KANG_BINV, KANG_PF>(KANG_A_ARGS);
+}
+#else
+#undef KG
+#undef PF
+#endif
+
+#if defined(__CUDACC__)
+// ---------------------------------------------------------------- turbo
+// Kernel A with the field inversion taken off the walk (`kangaroo_turbo`,
+// RTX 40/50). A block of 512 threads has TB_SETS inverter warps and TB_W
+// walking threads. The KGROUP_SMALL kangaroos of a walking thread form
+// TB_SETS sets of consecutive slots; each set has its own product per step.
+// While the threads walk the other sets, the set's inverter warp inverts
+// its TB_W products (one field inversion, Montgomery's trick over them), so
+// the walk does not wait for inversions and does no work for them beyond
+// posting its products. Every kangaroo makes exactly the steps of
+// `kangaroo`; only where its inverse comes from differs (it is unique).
+// Measured: RTX 5090 10.1 Gstep/s, RTX 4090 7.5 (block_inv: 9.7 and 7.4).
+// More sets give the inverters more time but leave no room for the jump
+// table in shared memory: slower (3 sets 9.4, 4 sets 9.2 on the 5090), as
+// were the inverters' running products in local memory (8.7). Inverting on
+// separate SMs was slower still.
+#ifndef TB_SETS
+#define TB_SETS 2
+#endif
+#define TB_W (512 - 32 * TB_SETS)
+#define TB_THREADS 512
+#define TB_SYNC_N (TB_W + 32) // the walkers and one inverter warp
+// Dynamic shared memory: per set the products (the inverses replace them)
+// and the inverters' running products, then the jump table.
+#define TB_SMEM (TB_SETS * TB_W * 32 * 2 + SJT_MAX * 4 * 16)
+
+FN void tb_sync(int id) {
+    asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(TB_SYNC_N) : "memory");
+}
+FN void tb_arrive(int id) {
+    asm volatile("bar.arrive %0, %1;" ::"r"(id), "r"(TB_SYNC_N) : "memory");
+}
+// Named barriers of set `set`: products posted, inverses ready.
+#define TB_POSTED(set) (1 + 2 * (set))
+#define TB_READY(set) (2 + 2 * (set))
+
+// Inverter warp of one set: `steps` times, replaces the TB_W products in buf
+// by their inverses.
+static __device__ __noinline__ void tb_inverter(fe *buf, fe *spre, int set, u32 steps) {
+    int lane = threadIdx.x & 31;
+#define TB_PRE(i) spre[(i) * 32 + lane]
+    fe one;
+    #pragma unroll
+    for (int w = 0; w < 8; w++) one.d[w] = 0;
+    one.d[0] = 1;
+    for (u32 s = 0; s < steps; s++) {
+        tb_sync(TB_POSTED(set));
+        fe acc = one;
+        for (int i = 0; i < TB_W / 32; i++) {
+            acc = fe_mul(acc, buf[i * 32 + lane]);
+            TB_PRE(i) = acc;
+        }
+        fe pex, sex;
+        warp_excl(acc, one, &pex, &sex);
+        fe tot = fe_shfl_idx(fe_mul(pex, acc), 31);
+#ifdef KANG_FAKEINV // timing experiments only: wrong results
+        fe inv = tot;
+#else
+        fe inv = fe_inv_gcd(tot);
+#endif
+        fe li = fe_mul(inv, fe_mul(pex, sex)); // 1 / acc of this lane
+        for (int i = TB_W / 32 - 1; i >= 0; i--) {
+            fe a = buf[i * 32 + lane];
+            buf[i * 32 + lane] = i > 0 ? fe_mul(li, TB_PRE(i - 1)) : li;
+            li = fe_mul(li, a);
+        }
+        tb_arrive(TB_READY(set));
+    }
+#undef TB_PRE
+}
+
+template <int KG>
+static __device__ __forceinline__ void turbo_walk(KANG_A_PARAMS) {
+    static_assert(KG % TB_SETS == 0, "KGROUP_SMALL must be a multiple of TB_SETS");
+    const int H = KG / TB_SETS; // kangaroos per set
+    extern __shared__ uint4 tb_smem[];
+    fe *sbuf = (fe *)tb_smem;              // [set][TB_W]
+    fe *spre = sbuf + TB_SETS * TB_W;      // [set][TB_W]
+    uint4 *sjt = (uint4 *)(sbuf + TB_SETS * TB_W * 2);
+    int use_s = jmask < SJT_MAX;
+    if (use_s)
+        for (u32 i = LID0; i < (jmask + 1) * 4; i += LSIZE0)
+            sjt[i] = ((GLOBAL const uint4 *)jt)[(i / 4) * (JT_WORDS / 4) + (i % 4)];
+    BARRIER();
+    int tid = threadIdx.x;
+    if (tid >= TB_W) {
+        int set = (tid - TB_W) >> 5;
+        tb_inverter(sbuf + set * TB_W, spre + set * TB_W, set, steps);
+        return;
+    }
+    u32 t = blockIdx.x * TB_W + tid;
+    u32 T = n / KG;
+    fe pre[KG];
+    fe one;
+    #pragma unroll
+    for (int w = 0; w < 8; w++) one.d[w] = 0;
+    one.d[0] = 1;
+
+    // Products of the first step, per set (the host may have changed kangaroos).
+    for (int set = 0; set < TB_SETS; set++) {
+        fe acc = one;
+        for (int i = set * H; i < set * H + H; i++) {
+            u32 k = (u32)i * T + t;
+            u32 f0 = kf[k];
+            if (!(f0 & (KF_FROZEN | KF_ADEAD))) {
+                fe x = load_soa(kx, k, n);
+                fe px = LJT((x.d[0] + (f0 >> KF_ASHIFT)) & jmask, JT_X);
+                if (!fe_eq(&px, &x)) acc = fe_mul(acc, fe_sub(px, x));
+            }
+            pre[i] = acc;
+        }
+        sbuf[set * TB_W + tid] = acc;
+        tb_arrive(TB_POSTED(set));
+    }
+
+    int up = 0; // slots of a set in descending order first
+    for (u32 s = 0; s < steps; s++) {
+        int more = s + 1 < steps;
+        for (int set = 0; set < TB_SETS; set++) {
+            int base = set * H;
+            tb_sync(TB_READY(set));
+            fe r = sbuf[set * TB_W + tid];
+            fe nacc = one;
+            for (int c = 0; c < H; c++) {
+                int slot = base + (up ? c : H - 1 - c);
+                u32 k = (u32)slot * T + t;
+                u32 flags = kf[k], flags0 = flags;
+                if (flags & (KF_FROZEN | KF_ADEAD)) {
+                    pre[slot] = nacc;
+                    continue;
+                }
+                fe x = load_soa(kx, k, n);
+                fe y = load_soa(ky, k, n);
+                u32 ahead = flags >> KF_ASHIFT;
+                u32 j = (x.d[0] + ahead) & jmask;
+                fe px = LJT(j, JT_X);
+                u32 rec = JR_DEAD;
+                fe x3 = x;
+                if (!fe_eq(&px, &x)) {
+                    fe dx = fe_sub(px, x);
+                    fe ik = (c < H - 1) ? fe_mul(r, pre[up ? slot + 1 : slot - 1]) : r;
+                    r = fe_mul(r, dx);
+                    fe py = LJT(j, JT_Y);
+                    fe lam = fe_mul(fe_sub(py, y), ik);
+                    x3 = fe_canon(fe_sub(fe_sub(fe_sqr(lam), x), px));
+                    fe y3 = fe_canon(fe_sub(fe_mul(lam, fe_sub(x, x3)), y));
+                    if ((y3.d[0] & 1) && (x3.d[0] & jmask) == j) {
+                        ahead++;
+                        x3 = x;
+                        rec = ahead > jmask ? JR_DEAD : JR_PEND;
+                        flags = (flags & ~(0xFFFu << KF_ASHIFT)) | (ahead << KF_ASHIFT);
+                    } else {
+                        rec = j;
+                        if (y3.d[0] & 1) {
+                            y3 = fe_canon(fe_neg(y3));
+                            rec |= JR_FLIP;
+                        }
+                        if (lz_bits(&x3, check_bits)) rec |= JR_CKPT;
+                        if (lz_bits(&x3, audit_bits)) {
+                            rec |= JR_AUDIT;
+                            if (lz_bits(&x3, dp_bits)) {
+                                rec |= JR_DP;
+                                u32 idx = ATOMIC_INC(dpx_count);
+                                if (idx < dpx_max) {
+                                    GLOBAL u32 *o = dpx + (u64)idx * DPX_WORDS;
+                                    o[0] = k; o[1] = s;
+                                    #pragma unroll
+                                    for (int w = 0; w < 8; w++) o[2 + w] = x3.d[w];
+                                }
+                            }
+                        }
+                        store_soa(kx, k, n, &x3);
+                        store_soa(ky, k, n, &y3);
+                        ahead = 0;
+                        flags &= ~(0xFFFu << KF_ASHIFT);
+                    }
+                }
+                JL_STORE(&jl[(u64)s * n + k], (u16)rec);
+                if (rec == JR_DEAD) {
+                    flags |= KF_ADEAD;
+                } else if (more) {
+                    fe nx = LJT((x3.d[0] + ahead) & jmask, JT_X);
+                    if (!fe_eq(&nx, &x3)) nacc = fe_mul(nacc, fe_sub(nx, x3));
+                }
+                if (flags != flags0) kf[k] = flags;
+                pre[slot] = nacc;
+            }
+            if (more) {
+                sbuf[set * TB_W + tid] = nacc;
+                tb_arrive(TB_POSTED(set));
+            }
+        }
+        up = !up;
+    }
+}
+KERNEL __launch_bounds__(TB_THREADS, 1) void kangaroo_turbo(KANG_A_PARAMS) {
+    turbo_walk<KGROUP_SMALL>(KANG_A_ARGS);
+}
+#endif
 
 // Kernel B: replays the jump records of the last `steps` steps of kernel A,
 // one kangaroo per work item, with the distances in registers: d += e*J[j]
@@ -1292,7 +1649,7 @@ KERNEL void kangaroo_dist(GLOBAL u32 *RESTRICT kd, GLOBAL u32 *RESTRICT ka,
     while (sb < 31 && (1u << sb) <= steps) sb++;
     int near_limit = jump_bits + sb + 2 > limit_bits || reaches_signed(&d, limit_bits - 1);
     for (u32 s = 0; s < steps && !dead; s++) {
-        u32 rec = jl[(u64)s * n + k];
+        u32 rec = JL_LOAD(&jl[(u64)s * n + k]);
         if (rec == JR_DEAD) { dead = 1; break; }
         quiet++; // one point addition
         if (rec == JR_PEND) continue;

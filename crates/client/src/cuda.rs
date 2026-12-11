@@ -28,6 +28,7 @@ type CuContext = *mut c_void;
 type CuModule = *mut c_void;
 type CuFunction = *mut c_void;
 type CuDevicePtr = u64;
+type CuStream = *mut c_void;
 
 const ATTR_CLOCK_RATE: c_int = 13;
 const ATTR_MULTIPROCESSOR_COUNT: c_int = 16;
@@ -37,7 +38,21 @@ const ATTR_CC_MINOR: c_int = 76;
 const ATTR_PCI_BUS_ID: c_int = 33;
 const ATTR_PCI_DEVICE_ID: c_int = 34;
 const ATTR_PCI_DOMAIN_ID: c_int = 50;
+const ATTR_MAX_PERSISTING_L2: c_int = 108;
+const ATTR_MAX_ACCESS_WINDOW: c_int = 109;
 const FUNC_MAX_THREADS_PER_BLOCK: c_int = 0;
+const FUNC_MAX_DYNAMIC_SHARED: c_int = 8;
+/// `kangaroo_turbo`: kangaroo sets and inverter warps per block (its
+/// TB_SETS), walking threads (TB_W), threads and dynamic shared memory
+/// (TB_SMEM).
+const TB_SETS: usize = 2;
+const TB_W: usize = 512 - 32 * TB_SETS;
+const TB_THREADS: usize = 512;
+const TB_SMEM: usize = TB_SETS * TB_W * 32 * 2 + 512 * 4 * 16;
+const LIMIT_PERSISTING_L2: c_int = 0x06;
+const STREAM_ATTR_ACCESS_POLICY_WINDOW: c_int = 1;
+const ACCESS_PERSISTING: u32 = 2;
+const ACCESS_STREAMING: u32 = 1;
 
 /// The driver API functions we use.
 struct Driver {
@@ -61,6 +76,7 @@ struct Driver {
         *const c_char,
     ) -> CuResult,
     func_get_attribute: unsafe extern "system" fn(*mut c_int, c_int, CuFunction) -> CuResult,
+    func_set_attribute: unsafe extern "system" fn(CuFunction, c_int, c_int) -> CuResult,
     mem_alloc: unsafe extern "system" fn(*mut CuDevicePtr, usize) -> CuResult,
     mem_free: unsafe extern "system" fn(CuDevicePtr) -> CuResult,
     memcpy_htod: unsafe extern "system" fn(CuDevicePtr, *const c_void, usize) -> CuResult,
@@ -80,6 +96,11 @@ struct Driver {
         *mut *mut c_void,
     ) -> CuResult,
     get_error_string: unsafe extern "system" fn(CuResult, *mut *const c_char) -> CuResult,
+    ctx_set_limit: unsafe extern "system" fn(c_int, usize) -> CuResult,
+    stream_create: unsafe extern "system" fn(*mut CuStream, c_uint) -> CuResult,
+    stream_destroy: unsafe extern "system" fn(CuStream) -> CuResult,
+    /// The value is a CUstreamAttrValue union (64 bytes).
+    stream_set_attribute: unsafe extern "system" fn(CuStream, c_int, *const u8) -> CuResult,
 }
 
 impl Driver {
@@ -113,12 +134,17 @@ impl Driver {
                 module_get_function: sym!("cuModuleGetFunction"),
                 module_get_global: sym!("cuModuleGetGlobal_v2"),
                 func_get_attribute: sym!("cuFuncGetAttribute"),
+                func_set_attribute: sym!("cuFuncSetAttribute"),
                 mem_alloc: sym!("cuMemAlloc_v2"),
                 mem_free: sym!("cuMemFree_v2"),
                 memcpy_htod: sym!("cuMemcpyHtoD_v2"),
                 memcpy_dtoh: sym!("cuMemcpyDtoH_v2"),
                 launch_kernel: sym!("cuLaunchKernel"),
                 get_error_string: sym!("cuGetErrorString"),
+                ctx_set_limit: sym!("cuCtxSetLimit"),
+                stream_create: sym!("cuStreamCreate"),
+                stream_destroy: sym!("cuStreamDestroy_v2"),
+                stream_set_attribute: sym!("cuStreamSetAttribute"),
                 _lib: lib,
             };
             d.check((d.init)(0), "cuInit")?;
@@ -549,14 +575,73 @@ pub struct CudaKangaroo {
     dist: CuFunction,
     /// `kangaroo_set`: writes re-seeded kangaroos.
     setter: CuFunction,
+    /// `kangaroo_turbo` (kernel A with the inversions on two inverter warps
+    /// of each block), used in place of `func` when the work items fill its
+    /// blocks.
+    turbo: Option<CuFunction>,
     block: usize,
     items: usize,
+    /// Kangaroos per work item of `func`.
+    kgroup: usize,
+    /// Bytes of persisting L2 cache for the hot state (0: not used).
+    persist: usize,
+    /// Largest access-policy window of the device.
+    max_window: usize,
     bufs: Option<KBufs>,
 }
 
+/// Bytes of kernel A's state per kangaroo that it reads and writes every
+/// step: x and y (8 words each) and the flags (2 words).
+const HOT_BYTES: usize = 72;
+
+/// Kangaroo layout for a CUDA device: (small groups, threads per SM, block
+/// size, persisting L2 bytes). GPUs with a large persisting L2 cache (RTX 40
+/// and 50: 49 and 60 MB) run small groups with a herd whose hot state about
+/// fills it; there the walk is limited by memory, not by the arithmetic.
+/// 512 threads per SM in blocks of 512 (the most that run at once with 128
+/// registers) and 12 kangaroos per thread were measured best for
+/// `kangaroo_small` (RTX 4090 6.8-7.5, RTX 5090 9.7 Gstep/s, against 3.8 and
+/// 5.9 with the large layout); `CudaKangaroo::new` then runs
+/// `kangaroo_turbo` with this block size (7.5 and 10.1). The others (RTX
+/// 30: 4 MB) keep large groups, measured best there.
+/// BTCPUZZLE_KANG_GROUP=small|large, BTCPUZZLE_KANG_PER_SM,
+/// BTCPUZZLE_KANG_BLOCK and BTCPUZZLE_KANG_L2=0 override the choice.
+fn kangaroo_layout(sms: usize, persist_max: usize) -> (bool, usize, usize, usize) {
+    let env = |k: &str| std::env::var(k).ok();
+    let small = match env("BTCPUZZLE_KANG_GROUP").as_deref() {
+        Some("small") => true,
+        Some("large") => false,
+        _ => persist_max >= 16 << 20,
+    };
+    let block: usize = env("BTCPUZZLE_KANG_BLOCK")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512)
+        .max(32);
+    let per_sm = env("BTCPUZZLE_KANG_PER_SM")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| {
+            if !small {
+                return 512;
+            }
+            // Fill the persisting L2 (plus 10%, the rest of the L2 helps),
+            // with at most 512 threads per SM (128 registers each).
+            let kangaroos = persist_max * 11 / 10 / HOT_BYTES;
+            let threads = kangaroos / (sms.max(1) * crate::kangaroo_engine::KGROUP_SMALL);
+            (((threads + block / 2) / block) * block).clamp(block, 512.max(block))
+        });
+    let l2 = env("BTCPUZZLE_KANG_L2").as_deref() != Some("0");
+    let persist = if small && l2 { persist_max } else { 0 };
+    (small, per_sm, block, persist)
+}
+
 struct KBufs {
-    /// The kernel state arrays (kangaroo_engine::STATE_WORDS order).
-    state: Vec<DevBuf>,
+    /// One allocation for the state arrays, kx, ky and kf first (the part
+    /// kept in the persisting L2 cache).
+    _arena: DevBuf,
+    /// The state arrays in it (kangaroo_engine::STATE_WORDS order).
+    state: Vec<CuDevicePtr>,
+    /// The stream of kernel A (it carries the L2 access-policy window).
+    stream: CuStream,
     jt: DevBuf,
     count: DevBuf,
     out: DevBuf,
@@ -567,6 +652,14 @@ struct KBufs {
     dpx: DevBuf,
     /// Re-seed records for `kangaroo_set` (grown as needed; capacity in words).
     recs: Option<(DevBuf, usize)>,
+}
+
+impl Drop for KBufs {
+    fn drop(&mut self) {
+        if let Ok(d) = driver() {
+            unsafe { (d.stream_destroy)(self.stream) };
+        }
+    }
 }
 
 // See State: the context is made current at every entry point.
@@ -589,9 +682,23 @@ impl CudaKangaroo {
             unsafe { (d.module_load_data)(&mut module, FATBIN.as_ptr() as *const c_void) },
             "load kernel (is the NVIDIA driver up to date?)",
         )?;
+        let attr = |a: c_int| -> usize {
+            let mut v = 0;
+            unsafe { (d.device_get_attribute)(&mut v, a, info.ordinal) };
+            v.max(0) as usize
+        };
+        let (persist_max, max_window) =
+            (attr(ATTR_MAX_PERSISTING_L2), attr(ATTR_MAX_ACCESS_WINDOW));
+        let (small, per_sm, want_block, persist) =
+            kangaroo_layout(info.multiprocessors.max(1) as usize, persist_max);
+        let name = if small {
+            c"kangaroo_small"
+        } else {
+            c"kangaroo"
+        };
         let mut func: CuFunction = std::ptr::null_mut();
         d.check(
-            unsafe { (d.module_get_function)(&mut func, module, c"kangaroo".as_ptr()) },
+            unsafe { (d.module_get_function)(&mut func, module, name.as_ptr()) },
             "kernel",
         )?;
         let mut dist: CuFunction = std::ptr::null_mut();
@@ -606,22 +713,47 @@ impl CudaKangaroo {
         )?;
         let mut max_threads = 0;
         unsafe { (d.func_get_attribute)(&mut max_threads, FUNC_MAX_THREADS_PER_BLOCK, func) };
-        // 512 threads per block share one copy of the jump table in shared
-        // memory (RTX 3090: 3.08 Gstep/s, 256 threads 3.00).
-        let want: usize = std::env::var("BTCPUZZLE_KANG_BLOCK")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(512);
-        let block = want.min(max_threads.max(32) as usize);
-        let per_sm = crate::kangaroo_engine::items_per_unit(512);
+        // Large groups: 512 threads per block share one copy of the jump
+        // table in shared memory (RTX 3090: 3.08 Gstep/s, 256 threads 3.00).
+        let mut block = want_block.min(max_threads.max(32) as usize);
+        let mut per_sm = per_sm;
+        // Small groups run `kangaroo_turbo`, one block of TB_W walking
+        // threads per SM, unless the layout is set by hand or
+        // BTCPUZZLE_KANG_TURBO=0.
+        let env_set = |k: &str| std::env::var_os(k).is_some();
+        let mut turbo = None;
+        if small
+            && std::env::var("BTCPUZZLE_KANG_TURBO").as_deref() != Ok("0")
+            && !env_set("BTCPUZZLE_KANG_BLOCK")
+            && !env_set("BTCPUZZLE_KANG_PER_SM")
+        {
+            let mut f: CuFunction = std::ptr::null_mut();
+            let ok = unsafe { (d.module_get_function)(&mut f, module, c"kangaroo_turbo".as_ptr()) }
+                == 0
+                && unsafe { (d.func_set_attribute)(f, FUNC_MAX_DYNAMIC_SHARED, TB_SMEM as c_int) }
+                    == 0;
+            if ok {
+                turbo = Some(f);
+                block = TB_W;
+                per_sm = TB_W;
+            }
+        }
         let items = (info.multiprocessors.max(1) as usize * per_sm).max(block);
         Ok(CudaKangaroo {
             ctx,
             func,
             dist,
             setter,
+            turbo,
             block,
             items,
+            kgroup: if small {
+                crate::kangaroo_engine::KGROUP_SMALL
+            } else {
+                crate::kangaroo_engine::KGROUP
+            },
+            persist,
+            max_window,
             bufs: None,
         })
     }
@@ -642,13 +774,71 @@ impl crate::kangaroo_engine::GpuKangarooOps for CudaKangaroo {
         self.items
     }
 
+    fn kgroup(&self) -> usize {
+        self.kgroup
+    }
+
     fn upload(&mut self, n: usize, state: &[Vec<u32>], jt: &[u32]) -> Result<(), String> {
-        self.bind()?;
+        let d = self.bind()?;
+        self.bufs = None;
+        // kx, ky and kf first: the part kernel A reads and writes every step.
+        const ORDER: [usize; 6] = [0, 1, 5, 2, 3, 4];
+        let arena = DevBuf::new(state.iter().map(|s| s.len() * 4).sum())?;
+        let mut ptrs = vec![0; state.len()];
+        let mut off = 0;
+        for &i in &ORDER {
+            ptrs[i] = arena.ptr + off as u64;
+            d.check(
+                unsafe {
+                    (d.memcpy_htod)(
+                        ptrs[i],
+                        state[i].as_ptr() as *const c_void,
+                        state[i].len() * 4,
+                    )
+                },
+                "copy to device",
+            )?;
+            off += state[i].len() * 4;
+        }
+        let mut stream: CuStream = std::ptr::null_mut();
+        d.check(unsafe { (d.stream_create)(&mut stream, 0) }, "stream")?;
+        if self.persist > 0 {
+            let hot = (state[0].len() + state[1].len() + state[5].len()) * 4;
+            let window = hot.min(self.max_window);
+            // Keep the hot state in L2; if it is larger than the persisting
+            // part, a matching share of it is kept.
+            let set = || -> Result<(), String> {
+                d.check(
+                    unsafe { (d.ctx_set_limit)(LIMIT_PERSISTING_L2, self.persist) },
+                    "persisting L2 limit",
+                )?;
+                let ratio = (self.persist as f32 / window.max(1) as f32).min(1.0);
+                let mut v = [0u8; 64];
+                v[0..8].copy_from_slice(&arena.ptr.to_le_bytes());
+                v[8..16].copy_from_slice(&(window as u64).to_le_bytes());
+                v[16..20].copy_from_slice(&ratio.to_le_bytes());
+                v[20..24].copy_from_slice(&ACCESS_PERSISTING.to_le_bytes());
+                v[24..28].copy_from_slice(&ACCESS_STREAMING.to_le_bytes());
+                d.check(
+                    unsafe {
+                        (d.stream_set_attribute)(
+                            stream,
+                            STREAM_ATTR_ACCESS_POLICY_WINDOW,
+                            v.as_ptr(),
+                        )
+                    },
+                    "L2 access window",
+                )
+            };
+            // Only a speed-up: the walk works the same without it.
+            if let Err(e) = set() {
+                crate::log::warn(&format!("Kangaroo state not kept in L2 cache: {e}"));
+            }
+        }
         self.bufs = Some(KBufs {
-            state: state
-                .iter()
-                .map(|s| DevBuf::upload(s))
-                .collect::<Result<_, _>>()?,
+            _arena: arena,
+            state: ptrs,
+            stream,
             jt: DevBuf::upload(jt)?,
             count: DevBuf::upload(&[0u32])?,
             out: DevBuf::new(
@@ -667,15 +857,21 @@ impl crate::kangaroo_engine::GpuKangarooOps for CudaKangaroo {
     fn launch(&mut self, a: &crate::kangaroo_engine::LaunchArgs) -> Result<(), String> {
         let d = self.bind()?;
         let b = self.bufs.as_ref().ok_or("buffers not prepared")?;
-        let st: Vec<CuDevicePtr> = b.state.iter().map(|s| s.ptr).collect();
+        let st = &b.state;
         let (mut kx, mut ky, mut kd, mut ka, mut kc, mut kf) =
             (st[0], st[1], st[2], st[3], st[4], st[5]);
         let (mut jt, mut jl) = (b.jt.ptr, b.jl.ptr);
         let (mut dpx_count, mut dpx, mut count, mut out) =
             (b.dpx_count.ptr, b.dpx.ptr, b.count.ptr, b.out.ptr);
         let mut v = *a;
-        let items = a.n as usize / crate::kangaroo_engine::KGROUP;
-        let block = crate::kangaroo_engine::launch_local(items, self.block);
+        let items = a.n as usize / self.kgroup;
+        let (func, grid, block, smem) = match self.turbo {
+            Some(f) if items.is_multiple_of(TB_W) => (f, items / TB_W, TB_THREADS, TB_SMEM),
+            _ => {
+                let block = crate::kangaroo_engine::launch_local(items, self.block);
+                (self.func, items / block, block, 0)
+            }
+        };
         let mut a_args = [
             arg(&mut kx),
             arg(&mut ky),
@@ -692,7 +888,26 @@ impl crate::kangaroo_engine::GpuKangarooOps for CudaKangaroo {
             arg(&mut dpx),
             arg(&mut v.out_max),
         ];
-        launch_fn(d, self.func, items / block, block, &mut a_args)?;
+        // Kernel A on its stream (L2 window); kernel B on the default stream,
+        // which waits for it.
+        d.check(
+            unsafe {
+                (d.launch_kernel)(
+                    func,
+                    grid as c_uint,
+                    1,
+                    1,
+                    block as c_uint,
+                    1,
+                    1,
+                    smem as c_uint,
+                    b.stream,
+                    a_args.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            },
+            "launch",
+        )?;
         let mut v2 = *a;
         let mut jcount = a.jmask + 1;
         let mut b_args = [
@@ -755,7 +970,7 @@ impl crate::kangaroo_engine::GpuKangarooOps for CudaKangaroo {
         }
         let (rb, _) = b.recs.as_ref().unwrap();
         rb.write(recs)?;
-        let mut ptrs: Vec<CuDevicePtr> = b.state.iter().map(|s| s.ptr).collect();
+        let mut ptrs: Vec<CuDevicePtr> = b.state.clone();
         let mut p_recs = rb.ptr;
         let (mut a_count, mut a_n) = (count as u32, n as u32);
         let mut args: Vec<*mut c_void> = Vec::with_capacity(9);
@@ -791,9 +1006,33 @@ impl crate::kangaroo_engine::GpuKangarooOps for CudaKangaroo {
     fn read_array(&mut self, n: usize, i: usize) -> Result<Vec<u32>, String> {
         self.bind()?;
         let b = self.bufs.as_ref().ok_or("buffers not prepared")?;
-        let buf = b.state.get(i).ok_or("no such state array")?;
+        let ptr = *b.state.get(i).ok_or("no such state array")?;
         let mut v = vec![0u32; crate::kangaroo_engine::STATE_WORDS[i] * n];
-        buf.read(&mut v)?;
+        let d = driver()?;
+        d.check(
+            unsafe { (d.memcpy_dtoh)(v.as_mut_ptr() as *mut c_void, ptr, v.len() * 4) },
+            "copy from device",
+        )?;
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::kangaroo_layout;
+
+    // The layouts measured best on the cards of the table in the README
+    // (without BTCPUZZLE_KANG_* in the environment).
+    #[test]
+    fn kangaroo_layout_follows_the_persisting_l2_size() {
+        if std::env::vars().any(|(k, _)| k.starts_with("BTCPUZZLE_KANG_")) {
+            return;
+        }
+        // RTX 3090: 82 SMs, 4 MB persisting L2: large groups, no L2 window.
+        assert_eq!(kangaroo_layout(82, 4 << 20), (false, 512, 512, 0));
+        // RTX 4090: 128 SMs, 49 MB: 786k kangaroos (12 per thread).
+        assert_eq!(kangaroo_layout(128, 49 << 20), (true, 512, 512, 49 << 20));
+        // RTX 5090: 170 SMs, 60 MB: 1.04M kangaroos.
+        assert_eq!(kangaroo_layout(170, 60 << 20), (true, 512, 512, 60 << 20));
     }
 }

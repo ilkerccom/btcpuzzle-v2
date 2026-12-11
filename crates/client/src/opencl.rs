@@ -43,6 +43,17 @@ impl DeviceInfo {
         self.vendor.to_ascii_lowercase().contains("nvidia")
     }
 
+    /// Apple silicon GPU (M1, M2, ...). It shares memory with the CPU, but it
+    /// needs a full-size workload like a dedicated card.
+    pub fn is_apple(&self) -> bool {
+        self.vendor.eq_ignore_ascii_case("apple")
+    }
+
+    /// An integrated GPU that gets the small workload (Intel, AMD APUs).
+    fn small_workload(&self) -> bool {
+        self.integrated && !self.is_apple()
+    }
+
     fn score(&self) -> u64 {
         let base = self.compute_units as u64 * self.clock_mhz.max(1) as u64;
         if self.integrated {
@@ -142,8 +153,9 @@ impl OclSearcher {
         let local = LOCAL_SIZE
             .min(kernel_max)
             .min(device.max_work_group_size().unwrap_or(64).max(1));
-        // Enough work items to fill the device several times over.
-        let per_cu = if info.integrated { 256 } else { 1024 };
+        // Enough work items to fill the device several times over. Apple M2 Pro:
+        // 97 Mkey/s with 256 per compute unit, 233 Mkey/s with 1024.
+        let per_cu = if info.small_workload() { 256 } else { 1024 };
         let work_items =
             (info.compute_units as usize * per_cu).clamp(local, 1 << 18) / local * local;
 
@@ -340,8 +352,12 @@ impl OclKangaroo {
         let local = 64usize
             .min(kernel_max)
             .min(device.max_work_group_size().unwrap_or(64).max(1));
-        let per_cu = if info.integrated {
+        // Apple M2 Pro: 32 Mstep/s with 32 per compute unit, 235 with 256
+        // (and 226 with 512).
+        let per_cu = if info.small_workload() {
             32
+        } else if info.is_apple() {
+            crate::kangaroo_engine::items_per_unit(256)
         } else {
             crate::kangaroo_engine::items_per_unit(512)
         };

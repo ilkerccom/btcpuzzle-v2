@@ -793,7 +793,8 @@ fn devices(opts: &RunOpts) {
             }
         );
     }
-    if !cuda::built_in() {
+    // macOS has no CUDA (and no NVIDIA drivers): nothing to explain there.
+    if !cuda::built_in() && !cfg!(target_os = "macos") {
         println!("\nThis build has no CUDA backend; NVIDIA cards run through OpenCL.");
     }
 }

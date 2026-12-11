@@ -6,7 +6,7 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $distPath = (Resolve-Path $Dist).Path
-$archives = Get-ChildItem $distPath -File | Where-Object Name -Match '^btcpuzzle-.+-(windows|linux)-x64\.(zip|tar\.gz)$' | Sort-Object Name
+$archives = Get-ChildItem $distPath -File | Where-Object Name -Match '^btcpuzzle-.+-((windows|linux)-x64|macos-arm64)\.(zip|tar\.gz)$' | Sort-Object Name
 if (-not $archives) { throw "No release archives were found in $distPath." }
 $sums = Join-Path $distPath "SHA256SUMS.txt"
 $archives | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name } | Set-Content -Encoding ascii $sums

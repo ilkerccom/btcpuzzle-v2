@@ -30,3 +30,23 @@ jobs:
         run: |
           $env:BTCPUZZLE_NO_CUDA = '1'
           ./scripts/package.ps1 -Target windows
+  macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: 1.100.0, components: 'clippy,rustfmt' }
+      - shell: pwsh
+        run: ./scripts/check.ps1
+      - shell: pwsh
+        run: ./scripts/package.ps1 -Target macos
+      - name: CPU selftest of the packaged binary
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/pkg"
+          tar -xzf dist/btcpuzzle-*-macos-arm64.tar.gz -C "$RUNNER_TEMP/pkg"
+          cd "$RUNNER_TEMP/pkg"/btcpuzzle-*-macos-arm64
+          file btcpuzzle | grep -q arm64
+          shasum -a 256 -c SHA256SUMS.txt
+          ./btcpuzzle devices
+          ./btcpuzzle selftest --backend cpu --bits 24

@@ -9,6 +9,7 @@ jobs:
         include:
           - { os: ubuntu-24.04, target: linux }
           - { os: windows-2022, target: windows }
+          - { os: macos-15, target: macos }
     runs-on: ${{ matrix.os }}
     env:
       BTCPUZZLE_BUILD_HASH: ${{ secrets.BTCPUZZLE_BUILD_HASH }}

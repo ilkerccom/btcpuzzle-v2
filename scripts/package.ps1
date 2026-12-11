@@ -5,8 +5,12 @@
 .DESCRIPTION
   windows: builds on this machine (needs Rust; nvcc optional for CUDA).
   linux:   builds inside Docker (build/linux.Dockerfile, CUDA 12.8).
+  macos:   builds on this machine, which must be a Mac with Apple silicon
+           (M1/M2/M3/M4); GPUs run through Apple's OpenCL, no CUDA.
+           Not part of "all", which runs on Windows.
   Output:  dist/btcpuzzle-<version>-windows-x64.zip
            dist/btcpuzzle-<version>-linux-x64.tar.gz
+           dist/btcpuzzle-<version>-macos-arm64.tar.gz
   Each package holds btcpuzzle, README.md, LICENSE and pool.conf.example,
   plus SHA256SUMS.txt.
 
@@ -18,9 +22,10 @@
   ./scripts/package.ps1 -Target windows
   ./scripts/package.ps1 -Target linux
   ./scripts/package.ps1 -Target all
+  ./scripts/package.ps1 -Target macos
 #>
 param(
-    [ValidateSet("windows", "linux", "all")]
+    [ValidateSet("windows", "linux", "macos", "all")]
     [string]$Target = "all",
     [switch]$Official
 )
@@ -126,5 +131,45 @@ tar --sort=name --mtime="@$sourceDateEpoch" --owner=0 --group=0 --numeric-owner 
     Write-Host "-> $(Join-Path $dist "$name.tar.gz")"
 }
 
+function Build-MacOS {
+    Write-Host "== macOS arm64 release build"
+    if (-not $IsMacOS) { throw "The macOS package must be built on a Mac." }
+    $triple = "aarch64-apple-darwin"
+    $arch = (uname -m).Trim()
+    if ($arch -ne "arm64") { rustup target add $triple; if ($LASTEXITCODE -ne 0) { throw "rustup target add failed" } }
+    $sourceDateEpoch = if ($env:SOURCE_DATE_EPOCH) { $env:SOURCE_DATE_EPOCH } else { git log -1 --format=%ct }
+    if ($LASTEXITCODE -ne 0 -or $sourceDateEpoch -notmatch '^\d+$') { throw "Cannot determine SOURCE_DATE_EPOCH." }
+    # No CUDA on macOS; the target is set explicitly so an Intel Mac builds for Apple silicon too.
+    $env:BTCPUZZLE_NO_CUDA = "1"
+    $env:MACOSX_DEPLOYMENT_TARGET = "11.0"
+    $env:RUSTFLAGS = "--remap-path-prefix=$root=."
+    try {
+        cargo build --release -p btcpuzzle --target $triple
+        if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+    } finally {
+        Remove-Item Env:BTCPUZZLE_NO_CUDA, Env:MACOSX_DEPLOYMENT_TARGET, Env:RUSTFLAGS -ErrorAction SilentlyContinue
+    }
+    $name = "btcpuzzle-$version-macos-arm64"
+    $stage = Join-Path $dist $name
+    Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force $stage | Out-Null
+    Copy-Item "target/$triple/release/btcpuzzle" $stage
+    Copy-Item $docs $stage
+    chmod 755 (Join-Path $stage "btcpuzzle")
+    Write-Sums $stage
+    $tgz = Join-Path $dist "$name.tar.gz"
+    Remove-Item -Force $tgz -ErrorAction SilentlyContinue
+    # bsdtar: no extended attributes or AppleDouble files, fixed owner.
+    $env:COPYFILE_DISABLE = "1"
+    try {
+        tar --no-xattrs --uid 0 --gid 0 --numeric-owner -czf $tgz -C $dist $name
+        if ($LASTEXITCODE -ne 0) { throw "tar failed" }
+    } finally {
+        Remove-Item Env:COPYFILE_DISABLE -ErrorAction SilentlyContinue
+    }
+    Write-Host "-> $tgz"
+}
+
 if ($Target -in "windows", "all") { Build-Windows }
 if ($Target -in "linux", "all") { Build-Linux }
+if ($Target -eq "macos") { Build-MacOS }

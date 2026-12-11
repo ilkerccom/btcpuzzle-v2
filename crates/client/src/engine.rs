@@ -265,5 +265,29 @@ pub fn cpu_model() -> String {
             }
         }
     }
+    // macOS (also Apple silicon): "Apple M2", "Apple M3 Pro", ...
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = [0u8; 128];
+        let mut len = buf.len();
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"machdep.cpu.brand_string".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            let s = String::from_utf8_lossy(&buf[..len.min(buf.len())])
+                .trim_matches(char::from(0))
+                .trim()
+                .to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
     std::env::consts::ARCH.to_string()
 }
