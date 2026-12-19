@@ -78,13 +78,15 @@ fn decode_job(resp: RangeResponse, worker: &str, puzzle: u32) -> Result<Job, Str
     // number added to the base, not a suffix: a custom workload is one digit
     // longer than workloadStart (e.g. 0000000000 / 3ffffffffff), and gluing it to
     // the hex made the range about 16 times the size of the whole puzzle.
+    let workload_start = U256::from_hex(&resp.workload_start)?;
+    let workload_end = U256::from_hex(&resp.workload_end)?;
     let base = U256::from_hex(&format!(
         "{}{}",
         resp.hex,
         "0".repeat(resp.workload_start.len())
     ))?;
-    let (start, over_start) = base.add(&U256::from_hex(&resp.workload_start)?);
-    let (end, over_end) = base.add(&U256::from_hex(&resp.workload_end)?);
+    let (start, over_start) = base.add(&workload_start);
+    let (end, over_end) = base.add(&workload_end);
     if over_start || over_end {
         return Err(format!("range is outside the key space (hex {})", resp.hex));
     }
@@ -227,6 +229,15 @@ fn save_checkpoint(
     }
 }
 
+fn quarantine_checkpoint(path: &Path) -> Result<PathBuf, String> {
+    let quarantine = path.with_extension("checkpoint.corrupt");
+    if quarantine.exists() {
+        return Err("destination already exists".into());
+    }
+    std::fs::rename(path, &quarantine).map_err(|e| e.to_string())?;
+    Ok(quarantine)
+}
+
 fn drop_checkpoint(path: &Path) {
     let _ = std::fs::remove_file(path);
     CLAIMED.lock().unwrap().retain(|p| p != path);
@@ -302,7 +313,16 @@ fn claim_saved(ctx: &Context) -> Option<(Job, Resume, u64)> {
                     "The saved range progress {} is unusable ({why}); ignoring it.",
                     path.display()
                 ));
-                let _ = std::fs::remove_file(&path);
+                match quarantine_checkpoint(&path) {
+                    Ok(saved) => ctx.warn(&format!(
+                        "Preserved unusable checkpoint as {}.",
+                        saved.display()
+                    )),
+                    Err(e) => ctx.warn(&format!(
+                        "Could not quarantine {}: {e}; original preserved.",
+                        path.display()
+                    )),
+                }
             }
         }
     }
@@ -401,7 +421,7 @@ fn request_range(ctx: &Context) -> Result<Option<Job>, String> {
                     300
                 }
                 (_, ApiError::Status { code: 429, retry_after, .. }) => {
-                    let s = retry_after.unwrap_or(30);
+                    let s = retry_after.unwrap_or(30).min(300);
                     ctx.warn(&format!("Rate limited by the pool; waiting {s} s."));
                     s
                 }
@@ -822,13 +842,11 @@ fn scan_job(ctx: &Context, job: &Job, resume: Option<Resume>) -> Result<bool, St
             }
             Err(e) => {
                 if attempt == 1 {
-                    let lines: Vec<String> = keys.iter().map(|k| k.to_hex64_upper()).collect();
                     write_file(
                         &format!("FLAG_ERROR_{}.txt", job.resp.hex),
                         &format!(
-                            "Range: {}\nHashedProofKey: {hash}\nProof keys:\n{}\n",
-                            job.resp.hex,
-                            lines.join("\n")
+                            "Range: {}\nHashedProofKey: {hash}\nSubmission error: {e}\n",
+                            job.resp.hex
                         ),
                     );
                 }
@@ -950,6 +968,19 @@ mod tests {
     }
 
     #[test]
+    fn rejects_oversized_workload_before_building_base() {
+        let resp = RangeResponse {
+            hex: "3AB8443".into(),
+            puzzle_code: 71,
+            workload_start: "0".repeat(65),
+            workload_end: "1".into(),
+            target_address: "1MVDYgVaSN6iKKEsbzRUAYFrYJadLYZvvZ".into(),
+            proof_of_work_addresses: vec![],
+        };
+        assert!(decode_job(resp, "w", 71).is_err());
+    }
+
+    #[test]
     fn a_custom_workload_is_added_to_the_range_not_appended() {
         // The example of the pool's API documentation: workloadEnd is one digit
         // longer than workloadStart (puzzle 71 with ranges of 2^42 keys).
@@ -1027,6 +1058,41 @@ mod tests {
             let b = job(&next);
             assert_eq!(last_key(&a).add_u128(1).0, b.range.start, "{hex} -> {next}");
         }
+    }
+
+    #[test]
+    fn quarantine_preserves_checkpoint_contents() {
+        let dir = std::env::temp_dir().join(format!("btcpuzzle-quarantine-{}", guid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("71-test.checkpoint");
+        std::fs::write(&original, "damaged checkpoint data").unwrap();
+
+        let saved = quarantine_checkpoint(&original).unwrap();
+
+        assert!(!original.exists());
+        assert_eq!(
+            std::fs::read_to_string(&saved).unwrap(),
+            "damaged checkpoint data"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quarantine_does_not_replace_existing_destination() {
+        let dir = std::env::temp_dir().join(format!("btcpuzzle-quarantine-{}", guid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("71-test.checkpoint");
+        let destination = dir.join("71-test.checkpoint.corrupt");
+        std::fs::write(&original, "original data").unwrap();
+        std::fs::write(&destination, "existing data").unwrap();
+
+        assert!(quarantine_checkpoint(&original).is_err());
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "original data");
+        assert_eq!(
+            std::fs::read_to_string(&destination).unwrap(),
+            "existing data"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

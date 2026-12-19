@@ -45,6 +45,18 @@ impl ApiError {
     }
 }
 
+fn parse_flag_range_response(body: &str) -> Result<bool, ApiError> {
+    #[derive(Deserialize)]
+    struct FlagResponse {
+        #[serde(rename = "isSuccess")]
+        is_success: bool,
+    }
+
+    serde_json::from_str::<FlagResponse>(body)
+        .map(|response| response.is_success)
+        .map_err(|e| ApiError::Parse(format!("{e}: {}", body.trim())))
+}
+
 fn yes() -> bool {
     true
 }
@@ -95,8 +107,8 @@ pub struct Api {
     worker: String,
 }
 
-fn read_body(r: ureq::Response) -> String {
-    r.into_string().unwrap_or_default()
+fn read_body(r: ureq::Response) -> Result<String, String> {
+    r.into_string().map_err(|e| e.to_string())
 }
 
 impl Api {
@@ -128,13 +140,14 @@ impl Api {
         match res {
             Ok(r) => {
                 let code = r.status();
-                Ok((code, read_body(r)))
+                Ok((code, read_body(r).map_err(ApiError::Transport)?))
             }
             Err(ureq::Error::Status(code, r)) => {
                 let retry_after = r.header("Retry-After").and_then(|v| v.trim().parse().ok());
                 Err(ApiError::Status {
                     code,
-                    body: read_body(r),
+                    body: read_body(r)
+                        .unwrap_or_else(|e| format!("[response body read failed: {e}]")),
                     retry_after,
                 })
             }
@@ -152,8 +165,13 @@ impl Api {
             self.agent.get(&self.url(&format!("/puzzle/{code}/info"))),
             None,
         )?;
-        if status == 204 || body.trim().is_empty() {
+        if status == 204 {
             return Ok(None);
+        }
+        if body.trim().is_empty() {
+            return Err(ApiError::Parse(
+                "empty response body for puzzle info".into(),
+            ));
         }
         serde_json::from_str(&body)
             .map(Some)
@@ -205,10 +223,15 @@ impl Api {
             .set("GPUName", gpu_name)
             .set("GPUCount", &gpu_count.to_string());
         match self.send(req, None) {
-            Ok((_, body)) => Ok(body.contains("true")),
-            Err(ApiError::Status {
-                code: 400, body, ..
-            }) if body.contains("isSuccess") => Ok(false),
+            Ok((_, body)) => parse_flag_range_response(&body),
+            Err(e @ ApiError::Status { code: 400, .. }) => {
+                if let ApiError::Status { body, .. } = &e {
+                    if matches!(parse_flag_range_response(body), Ok(false)) {
+                        return Ok(false);
+                    }
+                }
+                Err(e)
+            }
             Err(e) => Err(e),
         }
     }
@@ -399,6 +422,15 @@ fn default_status() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flag_range_response_parser_handles_valid_and_invalid_json() {
+        assert!(parse_flag_range_response(r#"{"isSuccess":true}"#).unwrap());
+        assert!(!parse_flag_range_response(r#"{"isSuccess":false}"#).unwrap());
+        assert!(parse_flag_range_response("{}").is_err());
+        assert!(parse_flag_range_response(r#"{"isSuccess":"true"}"#).is_err());
+        assert!(parse_flag_range_response("not json").is_err());
+    }
     use std::io::{Read, Write};
     use std::net::TcpListener;
 

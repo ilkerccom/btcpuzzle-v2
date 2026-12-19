@@ -170,10 +170,25 @@ pub fn base_message(puzzle: u32, epoch: u32, index: u64, base_compressed_hex: &s
 
 // ---------------------------------------------------------------- public checks
 
+fn verifier_table_is_valid(params: &Params, table: &JumpTable) -> bool {
+    if params.validate().is_err()
+        || table.dist != params.jumps
+        || table.dist.len() != table.pts.len()
+        || table.dist.is_empty()
+        || !table.dist.len().is_power_of_two()
+    {
+        return false;
+    }
+    match JumpTable::new(&params.jumps) {
+        Ok(expected) => expected.pts == table.pts,
+        Err(_) => false,
+    }
+}
+
 /// The server's DP check: `x(B + d·G) == x`, distinguished, `|d|` in bounds.
 /// A point and its negative have the same x, so no sign is needed.
 pub fn verify_dp(base: &Affine, d: &SDist, x: &Fe, params: &Params) -> bool {
-    if d.is_zero() || bit_len(&d.mag) > params.max_distance_bits {
+    if params.validate().is_err() || d.is_zero() || bit_len(&d.mag) > params.max_distance_bits {
         return false;
     }
     match point_at(base, d) {
@@ -194,7 +209,13 @@ pub fn verify_audit(
     table: &JumpTable,
     max_steps: u64,
 ) -> bool {
-    if p.is_zero() || bit_len(&p.mag) > params.max_distance_bits || p == d {
+    if !verifier_table_is_valid(params, table)
+        || p.is_zero()
+        || d.is_zero()
+        || bit_len(&p.mag) > params.max_distance_bits
+        || bit_len(&d.mag) > params.max_distance_bits
+        || p == d
+    {
         return false;
     }
     let Some(start) = point_at(base, p) else {
@@ -574,6 +595,53 @@ mod tests {
             jumps: t.dist.clone(),
         };
         (p, t)
+    }
+
+    #[test]
+    fn verifiers_reject_invalid_inputs() {
+        let (params, t) = toy_params(32);
+        let base = mul_g(&U256::from_u128(12345)).unwrap();
+        let zero = SDist::ZERO;
+        let p = SDist::positive(U256::from_u128(123));
+        let d = SDist::positive(U256::from_u128(456));
+
+        assert!(!verify_dp(&base, &zero, &base.x, &params));
+
+        let mut bad_params = params.clone();
+        bad_params.dp_bits = 0;
+        assert!(!verify_dp(&base, &d, &base.x, &bad_params));
+        assert!(!verify_audit(&base, &p, &d, &base.x, &bad_params, &t, 100));
+
+        assert!(!verify_audit(&base, &zero, &d, &base.x, &params, &t, 100));
+        assert!(!verify_audit(&base, &p, &zero, &base.x, &params, &t, 100));
+        assert!(!verify_audit(&base, &p, &d, &base.x, &params, &t, 0));
+
+        let mut tampered_table = JumpTable {
+            dist: t.dist.clone(),
+            pts: t.pts.clone(),
+        };
+        tampered_table.dist[0] = tampered_table.dist[0].add(&U256::ONE).0;
+        assert!(!verify_audit(
+            &base,
+            &p,
+            &d,
+            &base.x,
+            &params,
+            &tampered_table,
+            100
+        ));
+
+        let mut malformed_table = table(32, 11);
+        malformed_table.pts.pop();
+        assert!(!verify_audit(
+            &base,
+            &p,
+            &d,
+            &base.x,
+            &params,
+            &malformed_table,
+            100
+        ));
     }
 
     /// DPs found by the batched walk pass the server's DP check and audit, and

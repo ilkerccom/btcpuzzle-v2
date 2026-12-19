@@ -47,7 +47,7 @@ In a terminal the client shows a live panel at the bottom of the window: puzzle 
 
 ### Resuming a range
 
-Progress of the current range is saved about every two minutes in `ranges/`. After a stop, a crash or a reboot, the client continues the same range from the last save, with the proof keys it already found, and flags it when it is done. A save belongs to the range, not to a worker: every worker of the same puzzle first finishes the saved ranges, so a changed worker name or number of GPUs loses nothing. This works in untrusted computer mode too.
+Progress of the current range is saved about every two minutes in `ranges/`. After a stop, a crash or a reboot, the client continues the same range from the last save, with the proof keys it already found, and flags it when it is done. A save belongs to the range, not to a worker: every worker of the same puzzle first finishes the saved ranges, so a changed worker name or number of GPUs loses nothing. This works in untrusted computer mode too. Use only one btcpuzzle process with a given working directory and its ranges/ folder at a time. Multiple GPUs are managed by that single process; do not run concurrent client instances sharing the same ranges/ folder.
 
 ### Several GPUs
 
